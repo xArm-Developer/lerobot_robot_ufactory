@@ -17,11 +17,6 @@ robot:
       start_tcp_pose: [400, 0, 150, -90, 0, 0]
       cameras:
         fisheye:
-          # type: uf::umi_camera
-          # serial_number: "250801DR48FB26001379"
-          # width: 1280
-          # height: 1280
-          # fps: 60
           type: opencv
           index_or_path: "/dev/v4l/by-id/usb-XVisio_Technology_XVisio_vSLAM_250801DR48FB26001379-video-index0"
           width: 1280
@@ -40,11 +35,6 @@ robot:
       start_tcp_pose: [400, 0, 150, 90, 0, 0]
       cameras:
         fisheye:
-          # type: uf::umi_camera
-          # serial_number: "250801DR48FB26001396"
-          # width: 1280
-          # height: 1280
-          # fps: 60
           type: opencv
           index_or_path: "/dev/v4l/by-id/usb-XVisio_Technology_XVisio_vSLAM_250801DR48FB26001396-video-index0"
           width: 1280
@@ -85,3 +75,8 @@ dataset:
   num_episodes: 100
   push_to_hub: False
   streaming_encoding: True
+  encoder_threads: 3
+  rgb_encoder:
+    vcodec: h264_nvenc
+    preset: 12        # 12 = p1（p2=13, p3=14, p4=15...）
+    crf: 30
