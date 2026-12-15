@@ -136,6 +136,8 @@ class UmiTeleop(UFBaseTeleop):
             self.xvlib = XVLib(self.config.serial_number, False, self.config.use_gripper)
             if not self.config.use_vive_tracker:
                 time.sleep(1) # wait xvlib init
+                self.xvlib.xv_fisheye_cameras_init()
+                time.sleep(0.5)
                 self.xvlib.xv_slam_init()
                 time.sleep(1) # wait slam init
             if self.config.use_gripper:

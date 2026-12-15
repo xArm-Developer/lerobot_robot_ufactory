@@ -1,6 +1,8 @@
 import os
 
 # register plugin
+from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig  
+from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig  
 import lerobot_robot_ufactory.cameras.umi_camera
 import lerobot_robot_ufactory.robots.uf_robot
 import lerobot_robot_ufactory.robots.uf_mock_robot
@@ -9,6 +11,11 @@ import lerobot_robot_ufactory.teleoperators.gello_teleop
 import lerobot_robot_ufactory.teleoperators.pika_teleop
 import lerobot_robot_ufactory.teleoperators.space_mouse
 import lerobot_robot_ufactory.teleoperators.umi_teleop
+
+# 优化 streaming video encoding：编码线程用 av.VideoFrame.from_ndarray 替换 PIL 路径
+# 可通过 UF_DISABLE_STREAMING_VIDEO_PATCH=1 关闭
+from lerobot_robot_ufactory.utils.video_encoder_patch import apply_streaming_video_patch as _apply_streaming_video_patch
+_apply_streaming_video_patch()
 
 _uf_patched = False
 
