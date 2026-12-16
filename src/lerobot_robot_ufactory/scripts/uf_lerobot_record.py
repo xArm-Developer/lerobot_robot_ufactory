@@ -20,6 +20,7 @@ from lerobot_robot_ufactory.scripts._uf_lerobot.record_loop import record_loop  
 from lerobot_robot_ufactory.teleoperators.uf_mock_teleop import UFMockTeleop
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
+from lerobot_robot_ufactory.utils.video_encoder_patch import prepare_streaming_encoder
 
 
 def record(
@@ -194,6 +195,8 @@ def record(
                 if kb_state.get_event('recorded'):
                     kb_state.set_event("rerecord_episode", False)
                     kb_state.set_event("exit_early", False)
+                    # 先预启动流式编码线程并完成 codec 初始化，避免首帧阻塞录制循环
+                    prepare_streaming_encoder(dataset)
                     if is_uf_teleop:
                         robot.configure()
                         obs = robot.get_observation()
