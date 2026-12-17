@@ -12,10 +12,11 @@ def _as_pose_array(pose) -> np.ndarray:
 
 def continuous_rotvec(new_rv, prev_rv):
     """Keep rotvec close to prev to avoid ±π flips.
-    An axis-angle vector r = angle*axis has infinitely many equivalent
-    representations: (angle + 2πk)*axis and (-angle + 2πk)*axis for any
-    integer k. This picks the representation closest to prev_rv in vector
-    space.
+
+    An axis-angle vector r = angle*axis represents the same rotation as
+    ``(angle + 2πk) * axis`` for any integer k.  Negating the angle (``-angle``)
+    gives the inverse rotation unless angle == π, so only the ``+angle`` family
+    is valid here.  Pick the k whose vector is closest to ``prev_rv``.
     """
     new_rv = np.asarray(new_rv, dtype=np.float64)
     prev_rv = np.asarray(prev_rv, dtype=np.float64)
@@ -26,22 +27,36 @@ def continuous_rotvec(new_rv, prev_rv):
     axis = new_rv / angle
     proj = np.dot(prev_rv, axis)
 
-    # Two equivalent families on the same axis: +angle + 2πk and -angle + 2πk
-    candidates = []
-    for base in (angle, -angle):
-        k = round((proj - base) / (2 * np.pi))
-        candidates.append((base + 2 * np.pi * k) * axis)
-
-    # Pick the candidate closest to prev_rv
-    return min(candidates, key=lambda c: np.linalg.norm(c - prev_rv))
+    k = round((proj - angle) / (2 * np.pi))
+    return (angle + 2 * np.pi * k) * axis
 
 def blend_poses(pose_a, pose_b, alpha):
-    """位姿混合: (1-alpha)*A + alpha*B, 旋转用 SO(3) 插值。
-    先将 pose_b 的 rotvec 归一化到与 pose_a 同符号半球，避免 ±π 跳变破坏线性混合。"""
-    blended_pos = (1 - alpha) * np.array(pose_a[:3]) + alpha * np.array(pose_b[:3])
-    # 旋转用线性混合 rotvec (delta 很小时近似 SLERP)
-    rot_b = continuous_rotvec(np.array(pose_b[3:6]), np.array(pose_a[3:6]))
-    blended_rot = (1 - alpha) * np.array(pose_a[3:6]) + alpha * rot_b
+    """位姿混合: 位置线性插值，旋转用 SO(3) 测地线插值（SLERP）。
+
+    ``alpha=0`` 返回 pose_a，``alpha=1`` 返回 pose_b（均只看前 6 维）。
+    旋转通过 scipy Rotation 计算最短测地线增量，再做指数映射缩放，最后用
+    ``continuous_rotvec`` 将轴角表示对齐到 pose_a 的分支，避免 ±π 跳变。
+    """
+    pose_a = _as_pose_array(pose_a)
+    pose_b = _as_pose_array(pose_b)
+    alpha = float(np.clip(alpha, 0.0, 1.0))
+    if alpha <= 0.0:
+        return pose_a[:6].tolist()
+    if alpha >= 1.0:
+        return pose_b[:6].tolist()
+
+    blended_pos = (1.0 - alpha) * pose_a[:3] + alpha * pose_b[:3]
+
+    from scipy.spatial.transform import Rotation
+
+    rot_a = Rotation.from_rotvec(pose_a[3:6])
+    rot_b = Rotation.from_rotvec(pose_b[3:6])
+    # 旋转增量 R_a^-1 * R_b 的 rotvec 取最短弧（角度在 [0, π]），
+    # 乘以 alpha 后左乘回 R_a，即沿测地线插值。
+    rot_rel = rot_a.inv() * rot_b
+    rot_blend = rot_a * Rotation.from_rotvec(alpha * rot_rel.as_rotvec())
+    blended_rot = continuous_rotvec(rot_blend.as_rotvec(), pose_a[3:6])
+
     return np.concatenate([blended_pos, blended_rot]).tolist()
 
 def compute_relative_axis_angle(rot_prev, rot_curr):

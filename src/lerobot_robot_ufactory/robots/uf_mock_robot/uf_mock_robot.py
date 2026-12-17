@@ -32,7 +32,6 @@ class UFMockRobot(Robot):
         self._jnt_obs_has_vel = config.observe_joint_vel if self._control_space == "joint" else False
         self._is_connected = False
         self._is_calibrated =True
-        self._cache_num = self.config.state_offset_action
         self._teleop_actions = []
 
         self.cameras = make_cameras_from_configs(config.cameras)
@@ -91,7 +90,12 @@ class UFMockRobot(Robot):
             self.calibrate()
 
     def configure(self) -> None:
-        pass
+        # Mock robot has no physical arm to reset; reset the linked teleop's
+        # reference/base pose so each episode starts from config.robot_base_pose
+        # instead of the previous episode's last action pose.
+        teleop = get_active_teleop(self.config.teleop_id)
+        if teleop is not None and hasattr(teleop, "reset_initial_pose"):
+            teleop.reset_initial_pose()
 
     def calibrate(self) -> None:
         self._is_calibrated = True
@@ -102,13 +106,10 @@ class UFMockRobot(Robot):
         new_act = teleop.get_action() if teleop else {}
         # Capture images from cameras
         for cam_key, cam in self.cameras.items():
-            new_act[f"{self.prefix}{cam_key}"] = cam.async_read()
-        
-        # if len(self._teleop_actions) >= self._cache_num:
-        #     act = self._teleop_actions.pop(0)
-        # else:
-        #     act = new_act
-        # self._teleop_actions.append(new_act)
+            frame = cam.async_read()
+            if frame is None:
+                raise ConnectionError(f"Camera '{cam_key}' returned no frame")
+            new_act[f"{self.prefix}{cam_key}"] = frame
 
         return new_act
 

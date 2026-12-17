@@ -75,7 +75,7 @@ class EvalConfig:
         return ["policy"]
 
 
-def eval_loop(cfg: EvalConfig, relative=False, rx_continuous=False, camera_width=0, camera_height=0):
+def eval_loop(cfg: EvalConfig, relative=False, rx_continuous=False, drift_blend_alpha=0.05, camera_width=0, camera_height=0):
     init_logging()
     if camera_width or camera_height:
         cfg.robot.cameras_args = {'w': camera_width, 'h': camera_height}
@@ -311,6 +311,15 @@ def eval_loop(cfg: EvalConfig, relative=False, rx_continuous=False, camera_width
                         delta = get_pose_from_feature_dict(robot_action_to_send, prefix=prefix)
                         curr_robot_pose = curr_robot_dict[key]['pose']
                         target_action_pose = to_absolute_pose(delta, curr_robot_pose)
+
+                        # 漂移修正：将目标指令位姿向当前实际机器人位姿拉近（旋转用 SLERP）
+                        if drift_blend_alpha > 0:
+                            # drift_blend_alpha = 0.05
+                            target_action_pose = np.asarray(
+                                blend_poses(target_action_pose, curr_robot_pose, drift_blend_alpha),
+                                dtype=np.float64,
+                            )
+
                         if not is_first:
                             prev_action_pose = prev_action_dict[key]['pose']
                             target_action_pose[3:6] = continuous_rotvec(target_action_pose[3:6], prev_action_pose[3:6])
@@ -346,8 +355,6 @@ def eval_loop(cfg: EvalConfig, relative=False, rx_continuous=False, camera_width
 
                     if relative:
                         curr_action_pose = get_pose_from_feature_dict(robot_action_to_send, prefix=prefix)
-                        # 相对增量模式: 漂移修正，将指令位姿温和拉回实际位姿
-                        # prev_action_pose = blend_poses(curr_action_pose, curr_robot_pose, 0.05)
                         prev_action_dict[key]['pose'] = curr_action_pose
 
                 # # Gripper look-ahead: peek ahead in the action queue to compensate
@@ -394,13 +401,14 @@ def main():
     arg_parser = argparse.ArgumentParser(description='configuration args')
     arg_parser.add_argument('--relative', action='store_true', help='is relative motion or not')
     arg_parser.add_argument('--rx_continuous', action='store_true', help='rx continuous or not')
+    arg_parser.add_argument('--drift_blend_alpha', type=float, required=False, default=0.0, help='drift correction blending factor, 0.0 means no correction, 1.0 means full correction')
     arg_parser.add_argument('--camera_width', type=int, required=False, default=0)
     arg_parser.add_argument('--camera_height', type=int, required=False, default=0)
     args, unknown = arg_parser.parse_known_args()
     sys.argv = [sys.argv[0]] + unknown
     register_third_party_plugins()
     cfg = get_cfg()
-    eval_loop(cfg, args.relative, args.rx_continuous, camera_width=args.camera_width, camera_height=args.camera_height)
+    eval_loop(cfg, args.relative, args.rx_continuous, drift_blend_alpha=args.drift_blend_alpha, camera_width=args.camera_width, camera_height=args.camera_height)
 
 
 if __name__ == "__main__":

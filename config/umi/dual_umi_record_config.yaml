@@ -7,7 +7,6 @@ robot:
       id: "left_uf_mock_robot"
       control_space: "cartesian"
       gripper_type: 1
-      state_offset_action: 3
       teleop_id: "umi_250801DR48FP26001318"
       cameras:
         fisheye:
@@ -21,7 +20,6 @@ robot:
       id: "right_uf_mock_robot"
       control_space: "cartesian"
       gripper_type: 1
-      state_offset_action: 3
       teleop_id: "umi_250801DR48FP26001295"
       cameras:
         fisheye:

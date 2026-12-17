@@ -84,19 +84,43 @@ class PikaTeleop(UFBaseTeleop, Thread):
         pass
 
     def configure(self) -> None:
-        pass
+        self.reset_initial_pose()
+
+    def reset_initial_pose(self) -> None:
+        """Reset reference/base pose to ``config.robot_base_pose``.
+
+        Used at the start of each episode in mock-robot mode: without a real
+        arm reset, the previous episode's final action pose would leak into the
+        next episode's base transform and cause cumulative pose drift.
+        """
+        robot_base_pose = list(self.config.robot_base_pose[:3]) + list(
+            map(math.radians, self.config.robot_base_pose[3:6])
+        )
+        with self._data_lock:
+            self.robot_base_matrix = Transformations.xyzrpy_to_rotation_matrix(*robot_base_pose)
+            self.begin_tracker_robot_matrix = None
+            self._last_robot_pose = Transformations.rotation_matrix_to_xyzrxryrz(self.robot_base_matrix)
+            self._last_gripper_pos = 0.0
+            self._last_action = None
+            self._teleop_enabled = False
 
     def connect(self, calibrate: bool = False) -> None:
         super().connect(calibrate)
+        self.stop_event.clear()
+        self._is_connected = True
         self.start()
 
     def disconnect(self):
         if not self._is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
-        self.stop_event.set()
-        self._is_connected = False
-        self.join()
+        try:
+            self.stop_event.set()
+            self._is_connected = False
+            if self.is_alive():
+                self.join()
+        finally:
+            super().disconnect()
     
     def set_teleop_enabled(self, enabled: bool, obs=None):
         with self._data_lock:
@@ -179,11 +203,12 @@ class PikaTeleop(UFBaseTeleop, Thread):
             pass
 
         if self.config.use_gripper:
-            distance  = min(max(self.pika_sense.get_gripper_distance(), 0), 100)
-            if distance is not None:
-                gripper_pos = (100 - distance) / (100 - 0)
-            else:
+            raw_distance = self.pika_sense.get_gripper_distance()
+            if raw_distance is None:
                 gripper_pos = 0.0
+            else:
+                distance = min(max(float(raw_distance), 0.0), 100.0)
+                gripper_pos = (100.0 - distance) / 100.0
             self._last_action.update({f"{self.prefix}gripper.pos": gripper_pos})
         return self._last_action
 

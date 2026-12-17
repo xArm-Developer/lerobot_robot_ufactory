@@ -51,6 +51,11 @@ class MultipleUmiTeleop(UFBaseTeleop):
     def configure(self) -> None:
         for teleop in self.teleops.values():
             teleop.configure()
+
+    def reset_initial_pose(self) -> None:
+        for teleop in self.teleops.values():
+            if hasattr(teleop, "reset_initial_pose"):
+                teleop.reset_initial_pose()
     
     def disconnect(self) -> None:
         super().disconnect()

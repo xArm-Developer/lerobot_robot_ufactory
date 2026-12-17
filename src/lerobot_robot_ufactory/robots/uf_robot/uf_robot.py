@@ -54,7 +54,11 @@ class GripperParam:
     def get_gripper_norm(self, grippos):
         if grippos is None:
             return self.gripper_norm
-        self.gripper_norm = (self.open_pos - grippos) / (self.open_pos - self.close_pos)
+        span = self.open_pos - self.close_pos
+        if span == 0:
+            return self.gripper_norm
+        norm = (self.open_pos - grippos) / span
+        self.gripper_norm = min(max(norm, 0.0), 1.0)
         return self.gripper_norm
 
 
@@ -267,7 +271,7 @@ class UFRobot(Robot, Thread):
                 self.real_arm.robotiq_set_activate(wait=True)
                 self.real_arm.robotiq_set_position(self._gripper_param.open_pos, wait=True)
             self._gripper_param.grippos = self._gripper_param.open_pos
-            self._gripper_param.gripper_norm = self._gripper_param.open_pos
+            self._gripper_param.gripper_norm = 0.0
             self.real_arm._arm._baud_checkset = False
             _, err_warn = self.real_arm.get_err_warn_code()
             if err_warn[0] != 0:
@@ -293,7 +297,8 @@ class UFRobot(Robot, Thread):
         if err_warn[0] != 0:
             raise RuntimeError(f"Failed to set correct state to UF robot! Controller Error code: {err_warn[0]} !")
 
-        if self._use_rt_report and not self._rt_report_normal:
+        if self._use_rt_report and self.ident is None:
+            self.report_stop_event.clear()
             self.start()
         time.sleep(0.2)
 
@@ -355,6 +360,8 @@ class UFRobot(Robot, Thread):
         for cam_key, cam in self.cameras.items():
             before_camread_t = time.perf_counter()
             frame = cam.async_read()
+            if frame is None:
+                raise ConnectionError(f"Camera '{cam_key}' returned no frame")
             shape = frame.shape
             if (self.camera_height > 0 and self.camera_height != shape[0]) or (self.camera_width > 0 and self.camera_width != shape[1]):
                 camera_width = self.camera_width if self.camera_width != 0 else shape[1]
@@ -453,9 +460,11 @@ class UFRobot(Robot, Thread):
         self.real_arm.set_mode(0)
         if self._use_rt_report:
             self.report_stop_event.set()
-            self.join()
+            if self.is_alive():
+                self.join(timeout=2.0)
+            self._rt_report_normal = False
         self.real_arm.disconnect()
-        # CHECK!! how about gripper? 
+        # CHECK!! how about gripper?
 
         for cam in self.cameras.values():
             cam.disconnect()
@@ -474,40 +483,72 @@ class UFRobot(Robot, Thread):
 
     def run(self):
         import socket
-        
-        robot_port = 30000 # DO NOT CHANGE
-        # create socket connection
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.setblocking(True)
-        sock.settimeout(1)
-        try:
-            sock.connect((self.config.robot_ip, robot_port))
 
-            buffer = sock.recv(4)
-            print(buffer)
-            while len(buffer) < 4:
-                buffer += sock.recv(4 - len(buffer))
-            size = convert.bytes_to_u32(buffer[:4])
-            print(f"UFACTORY Robot ({self.config.robot_ip}) RT Report Thread starts!! =======")
-            while not self.report_stop_event.is_set():
-                buffer += sock.recv(size - len(buffer))
-                if len(buffer) < size:
-                    continue
-                data = buffer[:size]
-                buffer = buffer[size:]
-                with self._update_lock:
-                    self.rt_actual_joint_pos = convert.bytes_to_fp32s(data[116:144], 7)
-                    self.rt_actual_joint_speed = convert.bytes_to_fp32s(data[144:172], 7)
-                    self.rt_cmd_tcp_pose = convert.bytes_to_fp32s(data[424:448], 6)
-                    self.rt_cmd_tcp_vel = convert.bytes_to_fp32s(data[448:472], 6)
-                    self.rt_actual_tcp_pose = convert.bytes_to_fp32s(data[472:496], 6)
-                    self.rt_actual_tcp_speed = convert.bytes_to_fp32s(data[496:520], 6)
-                self._rt_report_normal = True
-        finally:
+        robot_port = 30000  # DO NOT CHANGE
+        stale_timeout_s = 3.0
+        reconnect_delay_s = 0.5
+        while not self.report_stop_event.is_set():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setblocking(True)
+            sock.settimeout(1)
             try:
-                sock.close()
-            except Exception:
-                pass
-        self._rt_report_normal = False
+                sock.connect((self.config.robot_ip, robot_port))
+
+                buffer = b""
+                while len(buffer) < 4 and not self.report_stop_event.is_set():
+                    try:
+                        chunk = sock.recv(4 - len(buffer))
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    buffer += chunk
+                if len(buffer) < 4:
+                    raise ConnectionError("RT report connection closed during handshake")
+                size = convert.bytes_to_u32(buffer[:4])
+                print(f"UFACTORY Robot ({self.config.robot_ip}) RT Report Thread starts!! =======")
+                last_packet_t: float | None = None
+                while not self.report_stop_event.is_set():
+                    try:
+                        chunk = sock.recv(size - len(buffer))
+                    except socket.timeout:
+                        if last_packet_t is not None and time.perf_counter() - last_packet_t > stale_timeout_s:
+                            raise ConnectionError(
+                                f"No RT report packet for {stale_timeout_s:.1f}s"
+                            )
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        print(
+                            f"UFACTORY Robot ({self.config.robot_ip}) RT report connection closed by peer"
+                        )
+                        break
+                    buffer += chunk
+                    if len(buffer) < size:
+                        continue
+                    data = buffer[:size]
+                    buffer = buffer[size:]
+                    with self._update_lock:
+                        self.rt_actual_joint_pos = convert.bytes_to_fp32s(data[116:144], 7)
+                        self.rt_actual_joint_speed = convert.bytes_to_fp32s(data[144:172], 7)
+                        self.rt_cmd_tcp_pose = convert.bytes_to_fp32s(data[424:448], 6)
+                        self.rt_cmd_tcp_vel = convert.bytes_to_fp32s(data[448:472], 6)
+                        self.rt_actual_tcp_pose = convert.bytes_to_fp32s(data[472:496], 6)
+                        self.rt_actual_tcp_speed = convert.bytes_to_fp32s(data[496:520], 6)
+                    self._rt_report_normal = True
+                    last_packet_t = time.perf_counter()
+            except Exception as e:
+                logging.warning("UFACTORY Robot (%s) RT Report error: %s", self.config.robot_ip, e)
+            finally:
+                self._rt_report_normal = False
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            if not self.report_stop_event.is_set():
+                self.report_stop_event.wait(reconnect_delay_s)
         print(f"UFACTORY Robot ({self.config.robot_ip}) RT Report Thread Exit!! =======")

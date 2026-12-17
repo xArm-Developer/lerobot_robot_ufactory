@@ -33,12 +33,26 @@ class UmiTeleop(UFBaseTeleop):
 
         tracker_to_robot_eef = list(self.config.tracker_to_robot_eef[:3]) + list(map(math.radians, self.config.tracker_to_robot_eef[3:6]))
         self.tracker_to_robot_matrix = Transformations.xyzrpy_to_rotation_matrix(*tracker_to_robot_eef)
-        robot_base_pose = list(self.config.robot_base_pose[:3]) + list(map(math.radians, self.config.robot_base_pose[3:6]))
+        self._last_timestamp = 0
+        self.reset_initial_pose()
+
+    def reset_initial_pose(self) -> None:
+        """Reset reference/base pose to ``config.robot_base_pose``.
+
+        Used at the start of each episode in mock-robot mode: there is no real
+        arm to move back to the initial pose, so the teleop base transform must
+        be reset explicitly. Otherwise the previous episode's last action pose
+        leaks into the next episode and absolute poses drift cumulatively.
+        """
+        robot_base_pose = list(self.config.robot_base_pose[:3]) + list(
+            map(math.radians, self.config.robot_base_pose[3:6])
+        )
         self.robot_base_matrix = Transformations.xyzrpy_to_rotation_matrix(*robot_base_pose)
         self.begin_tracker_robot_matrix = None
         self._last_robot_pose = Transformations.rotation_matrix_to_xyzrxryrz(self.robot_base_matrix)
         self._last_gripper_pos = 0.0
-        self._last_timestamp = 0
+        self._last_action = None
+        self._teleop_enabled = False
 
     @property
     def action_features(self) -> dict:
@@ -83,7 +97,7 @@ class UmiTeleop(UFBaseTeleop):
         pass
 
     def configure(self) -> None:
-        pass
+        self.reset_initial_pose()
 
     def wait_slam_ready(self, repeat_times=3, timeout=8.0, min_confidence=0.5, stable_frames=5) -> bool:
         def _wait_slam_ready():

@@ -393,48 +393,80 @@ class UFMockTeleop(Teleoperator, threading.Thread):
     def run(self):
         sleep_time_s = 1 / self.config.fps
         next_record_time = time.perf_counter() + sleep_time_s
+        sock = self.rt_sock
+        if sock is None:
+            return
+        stale_timeout_s = 3.0
+        try:
+            buffer = b""
+            while self.is_connected and len(buffer) < 4:
+                try:
+                    chunk = sock.recv(4 - len(buffer))
+                except socket.timeout:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    return
+                buffer += chunk
+            if len(buffer) < 4:
+                return
+            size = convert.bytes_to_u32(buffer[:4])
+            print(f"UFACTORY Robot RT Report Thread starts!! size={size}")
+            gripper_pos = 1.0
+            last_packet_t: float | None = None
+            while self.is_connected:
+                try:
+                    chunk = sock.recv(size - len(buffer))
+                except socket.timeout:
+                    if last_packet_t is not None and time.perf_counter() - last_packet_t > stale_timeout_s:
+                        print("UFMockTeleop RT report: no packet received, stopping reader")
+                        break
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    print("UFMockTeleop RT report: connection closed by peer")
+                    break
+                buffer += chunk
+                if len(buffer) < size:
+                    continue
+                data = buffer[:size]
+                buffer = buffer[size:]
+                last_packet_t = time.perf_counter()
 
-        buffer = self.rt_sock.recv(4)
-        while len(buffer) < 4:
-            buffer += self.rt_sock.recv(4 - len(buffer))
-        size = convert.bytes_to_u32(buffer[:4])
-        print(f"UFACTORY Robot RT Report Thread starts!! size={size}")
-        gripper_pos = 1.0
-        while self.is_connected:
-            buffer += self.rt_sock.recv(size - len(buffer))
-            if len(buffer) < size:
-                continue
-            data = buffer[:size]
-            buffer = buffer[size:]
-            
-            with self._update_lock:
-                if self._record_status:
-                    time_now = time.perf_counter()
-                    if time_now - next_record_time >= -0.001:
-                        if self._is_joint_space:
-                            pose = convert.bytes_to_fp32s(data[116:144], 7) # joint angles
-                        else:
-                            pose = convert.bytes_to_fp32s(data[472:496], 6) # tcp pose
-
-                        if self.config.gripper_type > 0:
-                            if self._record_status & RECORD_GRIPPER:
-                                if size >= 744 and self._report_gripper:
-                                    external_device_info = convert.bytes_to_16s(data[738:744], 3)   # gripper: [pos, speed, current]
-                                    grippos = min(external_device_info[0] * 10, self.config.gripper_open)
-                                else:
-                                    _, grippos = self.arm.get_gripper_position()
-                                    grippos = min(grippos, self.config.gripper_open)
-                                grippos_norm = (self.config.gripper_open - grippos) / (self.config.gripper_open - self.config.gripper_close)
-                                pose.append(grippos_norm)  # add gripper pos
-                                gripper_pos = grippos_norm
-                            else:
-                                pose.append(gripper_pos)
-                        else:
+                with self._update_lock:
+                    if self._record_status:
+                        time_now = time.perf_counter()
+                        if time_now - next_record_time >= -0.001:
                             if self._is_joint_space:
-                                pose.append(gripper_pos)
+                                pose = convert.bytes_to_fp32s(data[116:144], 7) # joint angles
+                            else:
+                                pose = convert.bytes_to_fp32s(data[472:496], 6) # tcp pose
 
-                        self._action_datas.append(pose)
-                        next_record_time = time_now + sleep_time_s
+                            if self.config.gripper_type > 0:
+                                if self._record_status & RECORD_GRIPPER:
+                                    if size >= 744 and self._report_gripper:
+                                        external_device_info = convert.bytes_to_16s(data[738:744], 3)   # gripper: [pos, speed, current]
+                                        grippos = min(external_device_info[0] * 10, self.config.gripper_open)
+                                    else:
+                                        _, grippos = self.arm.get_gripper_position()
+                                        grippos = min(grippos, self.config.gripper_open)
+                                    grippos_norm = (self.config.gripper_open - grippos) / (self.config.gripper_open - self.config.gripper_close)
+                                    pose.append(grippos_norm)  # add gripper pos
+                                    gripper_pos = grippos_norm
+                                else:
+                                    pose.append(gripper_pos)
+                            else:
+                                if self._is_joint_space:
+                                    pose.append(gripper_pos)
+
+                            self._action_datas.append(pose)
+                            next_record_time = time_now + sleep_time_s
+        except Exception as e:
+            print(f"UFMockTeleop RT report thread error: {e}")
+        finally:
+            self._is_connected = False
 
     # delta action
     def get_action(self) -> dict[str, Any]:

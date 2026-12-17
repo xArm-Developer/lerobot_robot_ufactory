@@ -19,6 +19,7 @@ from lerobot.configs import parser
 from lerobot_robot_ufactory.scripts._uf_lerobot.record_loop import record_loop  # 覆盖星号导入的原生 record_loop
 from lerobot_robot_ufactory.teleoperators.uf_mock_teleop import UFMockTeleop
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
+from lerobot_robot_ufactory.teleoperators.space_mouse.space_mouse import SpaceMouseTeleop
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
 from lerobot_robot_ufactory.utils.video_encoder_patch import prepare_streaming_encoder
 
@@ -129,6 +130,9 @@ def record(
             )
 
         is_uf_teleop = isinstance(teleop, UFBaseTeleop)
+        # SpaceMouseTeleop is not a UFBaseTeleop subclass, but real-robot
+        # episodes still need robot.configure() at the start of each episode.
+        should_configure_robot = is_uf_teleop or isinstance(teleop, SpaceMouseTeleop)
 
         _events = {
             'exit': False,
@@ -197,10 +201,11 @@ def record(
                     kb_state.set_event("exit_early", False)
                     # 先预启动流式编码线程并完成 codec 初始化，避免首帧阻塞录制循环
                     prepare_streaming_encoder(dataset)
-                    if is_uf_teleop:
+                    if should_configure_robot:
                         robot.configure()
-                        obs = robot.get_observation()
-                        teleop.set_teleop_enabled(True, obs)
+                        if hasattr(teleop, "set_teleop_enabled"):
+                            obs = robot.get_observation()
+                            teleop.set_teleop_enabled(True, obs)
                     print(f'Recording episode {dataset.num_episodes}')
                     if listener:
                         print('⌨   [ESC] Exit  [←] Discard(Rerecord)  [→] Save')

@@ -3,7 +3,6 @@ robot:
   id: "uf_mock_robot"  
   control_space: "cartesian"
   gripper_type: 2
-  state_offset_action: 3
   teleop_id: "pika_xxxx"
   cameras:
     fisheye:

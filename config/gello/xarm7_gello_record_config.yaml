@@ -16,8 +16,8 @@ teleop:
 
 dataset:
   # root of local repo: /home/<user_name>/.cache/huggingface/lerobot (default)
-  root: "/home/uf/Data/lerobot_datas/record/ufactory/xarm6_gello_datas"
-  repo_id: "ufactory/xarm6_gello_datas"
+  root: "/home/uf/Data/lerobot_datas/record/ufactory/xarm7_gello_datas"
+  repo_id: "ufactory/xarm7_gello_datas"
   single_task: "Pick up the purple grape and drop into the box on the left."
   fps: 30
   episode_time_s: 60  # max duration for one episode
