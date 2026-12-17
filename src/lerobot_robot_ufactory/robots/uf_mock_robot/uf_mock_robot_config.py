@@ -14,6 +14,7 @@ class UFMockRobotConfig(RobotConfig):
     control_space: str = "joint"
     gripper_type: int = 1           # 1: xArm Gripper, 10: Pika Gripper
     observe_joint_vel: bool = False # only effective in joint control mode
+    state_offset_action: int = 3    # deprecated, only for backward compatibility with old configs
 
     def __post_init__(self):
         super().__post_init__()
