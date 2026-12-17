@@ -33,6 +33,14 @@ class UmiTeleop(UFBaseTeleop):
 
         tracker_to_robot_eef = list(self.config.tracker_to_robot_eef[:3]) + list(map(math.radians, self.config.tracker_to_robot_eef[3:6]))
         self.tracker_to_robot_matrix = Transformations.xyzrpy_to_rotation_matrix(*tracker_to_robot_eef)
+        # robot_base_pose 来自静态配置，预先计算一次，reset 时只做赋值
+        robot_base_pose = list(self.config.robot_base_pose[:3]) + list(
+            map(math.radians, self.config.robot_base_pose[3:6])
+        )
+        self._initial_robot_base_matrix = Transformations.xyzrpy_to_rotation_matrix(*robot_base_pose)
+        self._initial_last_robot_pose = Transformations.rotation_matrix_to_xyzrxryrz(
+            self._initial_robot_base_matrix
+        )
         self._last_timestamp = 0
         self.reset_initial_pose()
 
@@ -44,12 +52,9 @@ class UmiTeleop(UFBaseTeleop):
         be reset explicitly. Otherwise the previous episode's last action pose
         leaks into the next episode and absolute poses drift cumulatively.
         """
-        robot_base_pose = list(self.config.robot_base_pose[:3]) + list(
-            map(math.radians, self.config.robot_base_pose[3:6])
-        )
-        self.robot_base_matrix = Transformations.xyzrpy_to_rotation_matrix(*robot_base_pose)
+        self.robot_base_matrix = self._initial_robot_base_matrix.copy()
         self.begin_tracker_robot_matrix = None
-        self._last_robot_pose = Transformations.rotation_matrix_to_xyzrxryrz(self.robot_base_matrix)
+        self._last_robot_pose = list(self._initial_last_robot_pose)
         self._last_gripper_pos = 0.0
         self._last_action = None
         self._teleop_enabled = False
@@ -161,6 +166,13 @@ class UmiTeleop(UFBaseTeleop):
             if not self.config.use_vive_tracker:
                 self.wait_slam_ready()
         except Exception:
+            self._is_connected = False
+            self._teleop_enabled = False
+            self._last_action = None
+            try:
+                super().disconnect()
+            except Exception:
+                pass
             self._cleanup()
             raise
 
@@ -280,8 +292,17 @@ class UmiTeleop(UFBaseTeleop):
         self._last_action[f"{self.prefix}pose.rz"] = robot_target_pose[5]
 
         if self.config.use_gripper:
-            _, clamp_data = self.xvlib.xv_get_clamp_stream_data()
-            gripper_pos = (87 - clamp_data.data) / (87 - 0)
+            ret, clamp_data = self.xvlib.xv_get_clamp_stream_data()
+            if ret != 0:
+                if not getattr(self, "_clamp_warned", False):
+                    print(f'[{self.prefix}UMI{self.config.serial_number}] failed to read clamp stream data, ret={ret}')
+                    self._clamp_warned = True
+                gripper_pos = self._last_gripper_pos
+            else:
+                self._clamp_warned = False
+                gripper_pos = (87.0 - float(clamp_data.data)) / 87.0
+                gripper_pos = min(max(gripper_pos, 0.0), 1.0)
+                self._last_gripper_pos = gripper_pos
             self._last_action.update({f"{self.prefix}gripper.pos": gripper_pos})
 
         return self._last_action

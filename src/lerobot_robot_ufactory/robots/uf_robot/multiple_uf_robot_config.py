@@ -11,6 +11,7 @@ class MultipleUFRobotConfig(RobotConfig):
     async_connect: bool = True
     async_configure: bool = True
     async_action: bool = False
+    action_queue_maxsize: int = 1
     cameras_args: dict = None
 
     def __post_init__(self):

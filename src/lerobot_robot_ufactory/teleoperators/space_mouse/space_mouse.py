@@ -20,6 +20,7 @@ class SpaceMouseTeleop(Teleoperator, Thread):
         super().__init__(config)
         Thread.__init__(self) # Do NOT REMOVE!
         self.stop_event = Event()
+        self._ready_event = Event()
         self.config = config
         self.max_value = config.max_value
         self.frequency = config.frequency
@@ -90,7 +91,16 @@ class SpaceMouseTeleop(Teleoperator, Thread):
         pass
 
     def connect(self, calibrate: bool = False) -> None:
+        if self._is_connected or self.is_alive():
+            raise DeviceAlreadyConnectedError(f"{self} is already connected")
+        self.stop_event.clear()
+        self._ready_event.clear()
         self.start()
+        if not self._ready_event.wait(timeout=5.0) or not self._is_connected:
+            self.stop_event.set()
+            if self.is_alive():
+                self.join(timeout=1.0)
+            raise ConnectionError(f"{self} failed to initialize spnav device")
 
     def disconnect(self):
         if not self._is_connected:
@@ -98,7 +108,8 @@ class SpaceMouseTeleop(Teleoperator, Thread):
 
         self.stop_event.set()
         self._is_connected = False
-        self.join()
+        if self.is_alive():
+            self.join(timeout=2.0)
 
     def get_motion_state(self):
         me = self.motion_event
@@ -131,9 +142,12 @@ class SpaceMouseTeleop(Teleoperator, Thread):
 
     def run(self):
         from spnav import spnav_open, spnav_poll_event, spnav_close, SpnavMotionEvent, SpnavButtonEvent
-        spnav_open()
-        self._is_connected = True
+        opened = False
         try:
+            spnav_open()
+            opened = True
+            self._is_connected = True
+            self._ready_event.set()
             while not self.stop_event.is_set():
                 event = spnav_poll_event()
                 if isinstance(event, SpnavMotionEvent):
@@ -142,9 +156,13 @@ class SpaceMouseTeleop(Teleoperator, Thread):
                     self.button_state[event.bnum] = event.press
                 else:
                     time.sleep(1/200)
+        except Exception as exc:
+            print(f"{self} spnav thread error: {exc}")
         finally:
             self._is_connected = False
-            spnav_close()
+            self._ready_event.set()
+            if opened:
+                spnav_close()
 
     # delta action
     def get_action(self) -> dict[str, Any]:

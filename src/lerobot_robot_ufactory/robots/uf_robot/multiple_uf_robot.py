@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 
+import contextlib
 import queue
 import threading
 from typing import Any
@@ -28,14 +29,27 @@ class MultipleUFRobot(Robot):
             robot = UFRobot(robot_config, prefix=key)
             self.robots[key] = robot
             if self._is_async_action:
-                action_queue = queue.Queue()
+                maxsize = max(1, int(getattr(self.config, "action_queue_maxsize", 1)))
+                action_queue = queue.Queue(maxsize=maxsize)
                 self.action_queues[key] = action_queue
                 action_thread = threading.Thread(target=self.run_action_loop, args=(action_queue, robot), daemon=True)
                 self.action_threads[key] = action_thread
-                # action_thread.start()
         self.cameras = {}
         for robot in self.robots.values():
             self.cameras.update(robot.cameras)
+
+    @staticmethod
+    def _put_latest(action_queue: queue.Queue, item: Any) -> None:
+        """Put an item without blocking; drop the oldest item if the queue is full."""
+        while True:
+            try:
+                action_queue.put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    action_queue.get_nowait()
+                except queue.Empty:
+                    pass
 
     def run_action_loop(self, action_queue: queue.Queue, robot: Robot):
         while robot.is_connected:
@@ -71,19 +85,42 @@ class MultipleUFRobot(Robot):
 
     def connect(self, calibrate: bool = True) -> None:
         if self._is_async_connect:
+            errors: list[BaseException] = []
+
+            def _connect_one(robot: Robot) -> None:
+                try:
+                    robot.connect(calibrate=calibrate)
+                except BaseException as exc:  # noqa: BLE001 - propagate thread errors
+                    errors.append(exc)
+
             threads = []
             for robot in self.robots.values():
-                thread = threading.Thread(target=robot.connect, kwargs={"calibrate": calibrate}, daemon=True)
+                thread = threading.Thread(target=_connect_one, args=(robot,), daemon=True)
                 threads.append(thread)
                 thread.start()
             for thread in threads:
                 thread.join()
+            if errors:
+                for robot in self.robots.values():
+                    if robot.is_connected:
+                        with contextlib.suppress(Exception):
+                            robot.disconnect()
+                raise errors[0]
         else:
-            for robot in self.robots.values():
-                robot.connect(calibrate=calibrate)
+            connected: list[Robot] = []
+            try:
+                for robot in self.robots.values():
+                    robot.connect(calibrate=calibrate)
+                    connected.append(robot)
+            except Exception:
+                for robot in connected:
+                    with contextlib.suppress(Exception):
+                        robot.disconnect()
+                raise
         if self._is_async_action:
             for thread in self.action_threads.values():
-                thread.start()
+                if thread.ident is None:
+                    thread.start()
 
     def calibrate(self) -> None:
         for robot in self.robots.values():
@@ -91,13 +128,23 @@ class MultipleUFRobot(Robot):
 
     def configure(self) -> None:
         if self._is_async_configure:
+            errors: list[BaseException] = []
+
+            def _configure_one(robot: Robot) -> None:
+                try:
+                    robot.configure()
+                except BaseException as exc:  # noqa: BLE001 - propagate thread errors
+                    errors.append(exc)
+
             threads = []
             for robot in self.robots.values():
-                thread = threading.Thread(target=robot.configure, daemon=True)
+                thread = threading.Thread(target=_configure_one, args=(robot,), daemon=True)
                 threads.append(thread)
                 thread.start()
             for thread in threads:
                 thread.join()
+            if errors:
+                raise errors[0]
         else:
             for robot in self.robots.values():
                 robot.configure()
@@ -105,13 +152,14 @@ class MultipleUFRobot(Robot):
     def disconnect(self) -> None:
         if self._is_async_action:
             for key in self.robots:
-                self.action_queues[key].put(self._action_stop_sentinel)
+                self._put_latest(self.action_queues[key], self._action_stop_sentinel)
             for thread in self.action_threads.values():
-                thread.join(timeout=2.0)
+                if thread.is_alive():
+                    thread.join(timeout=2.0)
         for robot in self.robots.values():
             robot.disconnect()
 
-    def get_observation(self) -> dict[str, Any]:    
+    def get_observation(self) -> dict[str, Any]:
         observations = {}
         for robot in self.robots.values():
             observations.update(robot.get_observation())
@@ -121,7 +169,7 @@ class MultipleUFRobot(Robot):
         if self._is_async_action:
             for key, robot in self.robots.items():
                 action_subset = {k: v for k, v in action.items() if k.startswith(f"{key}.")}
-                self.action_queues[key].put(action_subset)
+                self._put_latest(self.action_queues[key], action_subset)
         else:
             for key, robot in self.robots.items():
                 action_subset = {k: v for k, v in action.items() if k.startswith(f"{key}.")}

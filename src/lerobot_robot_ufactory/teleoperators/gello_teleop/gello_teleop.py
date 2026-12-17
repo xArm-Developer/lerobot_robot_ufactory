@@ -138,9 +138,12 @@ class GelloTeleop(UFBaseTeleop):
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
         self._is_connected = False
-        if hasattr(self, "gello_agent") and self.gello_agent is not None:
-            try:
-                self.gello_agent.close()
-            except Exception:
-                logger.warning("Failed to close GelloAgent", exc_info=True)
-        logger.info(f"{self} disconnected.")
+        try:
+            if hasattr(self, "gello_agent") and self.gello_agent is not None:
+                try:
+                    self.gello_agent.close()
+                except Exception:
+                    logger.warning("Failed to close GelloAgent", exc_info=True)
+            logger.info(f"{self} disconnected.")
+        finally:
+            super().disconnect()

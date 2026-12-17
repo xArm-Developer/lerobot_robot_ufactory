@@ -1,5 +1,7 @@
-import time
+import contextlib
 import logging
+import threading
+import time
 
 # 配置日志
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -68,11 +70,11 @@ def check_pika_device(port):
 
 
 class PikaDevice(object):
-    # _instance = None
-    # _pika_sense_port = None
-    # _pika_gripper_port = None
-    # _lock = threading.Lock()
+    # port -> shared device instance
     PIKA_DEVICE_MAP = {}
+    # port -> number of live PikaDevice wrappers currently holding the device
+    _PIKA_DEVICE_REFS: dict[str, int] = {}
+    _PIKA_DEVICE_LOCK = threading.RLock()
 
     def __init__(self, dev_type=1, **kwargs):
         """
@@ -81,7 +83,7 @@ class PikaDevice(object):
         """
         if dev_type not in [1, 2, 3]:
             raise ValueError('不支持dev_type={}'.format(dev_type))
-        
+
         self._dev_type = dev_type
         self._pika_sense_port = kwargs.get('pika_sense_port', None)
         self._pika_gripper_port = kwargs.get('pika_gripper_port', None)
@@ -91,6 +93,8 @@ class PikaDevice(object):
 
         self._pika_sense = None
         self._pika_gripper = None
+        self._sense_acquired = False
+        self._gripper_acquired = False
 
         if (use_pika_sense and self._pika_sense_port is None) or (use_pika_gripper and self._pika_gripper_port is None):
             pika_ports = get_serial_ports()
@@ -109,7 +113,7 @@ class PikaDevice(object):
                     logger.info('✓ 检测到 Pika Gripper 设备: {}'.format(port))
                     if not use_pika_sense:
                         break
-        
+
             if use_pika_sense and self._pika_sense_port is None:
                 raise RuntimeError('未找到Pika Sense设备, 请检查连接')
 
@@ -122,82 +126,133 @@ class PikaDevice(object):
             print('Pika Gripper 设备:', self._pika_gripper_port)
 
         self.pika_tracker_device = None
-    
-    # def __new__(cls, *args, **kwargs):
-    #     if not cls._instance:
-    #         with cls._lock:
-    #             if not cls._instance:
-    #                 cls._instance = super().__new__(cls)
-    #                 cls._instance.init(*args, *kwargs)
-    #     return cls._instance
-    
+
+    def _acquire_shared(self, port: str, dev) -> None:
+        self.PIKA_DEVICE_MAP[port] = dev
+        self._PIKA_DEVICE_REFS[port] = self._PIKA_DEVICE_REFS.get(port, 0) + 1
+
+    def _release_device(self, kind: str) -> None:
+        with self._PIKA_DEVICE_LOCK:
+            if kind == "sense":
+                port = self._pika_sense_port
+                acquired = self._sense_acquired
+                self._pika_sense = None
+                self._sense_acquired = False
+            else:
+                port = self._pika_gripper_port
+                acquired = self._gripper_acquired
+                self._pika_gripper = None
+                self._gripper_acquired = False
+            if not acquired or port is None:
+                return
+            refs = self._PIKA_DEVICE_REFS.get(port, 0) - 1
+            if refs > 0:
+                self._PIKA_DEVICE_REFS[port] = refs
+                return
+            self._PIKA_DEVICE_REFS.pop(port, None)
+            dev = self.PIKA_DEVICE_MAP.pop(port, None)
+            if dev is not None:
+                with contextlib.suppress(Exception):
+                    dev.disconnect()
+
+    def close(self) -> None:
+        """Release this wrapper's references to shared Pika devices."""
+        self._release_device("sense")
+        self._release_device("gripper")
+
+    def disconnect(self) -> None:
+        self.close()
+
     def __del__(self):
-        if self._pika_sense:
-            self._pika_sense.disconnect()
-        if self._pika_gripper:
-            self._pika_gripper.disconnect()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @property
     def pika_sense(self):
         if self._dev_type not in [1, 3]:
             return None
-        if self._pika_sense is None:
-            if self._pika_sense_port in self.PIKA_DEVICE_MAP:
-                self._pika_sense = self.PIKA_DEVICE_MAP[self._pika_sense_port]
+        if self._pika_sense is not None:
+            return self._pika_sense
+        with self._PIKA_DEVICE_LOCK:
+            if self._pika_sense is not None:
                 return self._pika_sense
+            port = self._pika_sense_port
+            if port in self.PIKA_DEVICE_MAP:
+                sense = self.PIKA_DEVICE_MAP[port]
+                self._pika_sense = sense
+                self._sense_acquired = True
+                self._PIKA_DEVICE_REFS[port] = self._PIKA_DEVICE_REFS.get(port, 0) + 1
+                return sense
             from pika.sense import Sense
-            # 初始化Sense对象
-            self._pika_sense = Sense(port=self._pika_sense_port)
-            # 连接设备
-            if not self._pika_sense.connect():
-                raise RuntimeError('连接Pika Sense设备失败')
-            logger.info('Pika Sense设备连接成功')
-            self.PIKA_DEVICE_MAP[self._pika_sense_port] = self._pika_sense  # 注册共享
+            sense = None
+            try:
+                sense = Sense(port=port)
+                if not sense.connect():
+                    raise RuntimeError('连接Pika Sense设备失败')
+                logger.info('Pika Sense设备连接成功')
+                tracker = sense.get_vive_tracker()
+                if not tracker:
+                    raise RuntimeError('Vive Tracker初始化失败')
+                logger.info('Vive Tracker初始化成功')
+                time.sleep(2)
+                devices = sense.get_tracker_devices()
+                if not devices:
+                    raise RuntimeError('未检测到Vive Tracker设备')
+                logger.info('检测到Vive Tracker设备: {}'.format(devices))
+                self.pika_tracker_device = None
+                for device in devices:
+                    if device.startswith('WM'):
+                        self.pika_tracker_device = device
+                        break
+                else:
+                    self.pika_tracker_device = devices[0]
+                logger.info('开始跟踪设备: {}\n'.format(self.pika_tracker_device))
+            except Exception:
+                if sense is not None:
+                    with contextlib.suppress(Exception):
+                        sense.disconnect()
+                raise
+            self._acquire_shared(port, sense)
+            self._pika_sense = sense
+            self._sense_acquired = True
+            return sense
 
-            # 配置Vive Tracker（可选）
-            # sense.set_vive_tracker_config(config_path='path/to/config', lh_config='lighthouse_config')
-
-            tracker = self._pika_sense.get_vive_tracker()
-            if not tracker:
-                self._pika_sense.disconnect()
-                raise RuntimeError('Vive Tracker初始化失败')
-            logger.info('Vive Tracker初始化成功')
-            time.sleep(2)
-
-            devices = self._pika_sense.get_tracker_devices()
-            if not devices:
-                self._pika_sense.disconnect()
-                raise RuntimeError('未检测到Vive Tracker设备')
-            logger.info('检测到Vive Tracker设备: {}'.format(devices))
-
-            self.pika_tracker_device = None
-            for device in devices:
-                if device.startswith('WM'):
-                    self.pika_tracker_device = device
-                    break
-            else:
-                self.pika_tracker_device = devices[0]
-            logger.info('开始跟踪设备: {}\n'.format(self.pika_tracker_device))
-        return self._pika_sense
-    
     @property
     def pika_gripper(self):
         if self._dev_type not in [2, 3]:
             return None
-        if self._pika_gripper is None:
-            if self._pika_gripper_port in self.PIKA_DEVICE_MAP:
-                self._pika_gripper = self.PIKA_DEVICE_MAP[self._pika_gripper_port]
+        if self._pika_gripper is not None:
+            return self._pika_gripper
+        with self._PIKA_DEVICE_LOCK:
+            if self._pika_gripper is not None:
                 return self._pika_gripper
+            port = self._pika_gripper_port
+            if port in self.PIKA_DEVICE_MAP:
+                gripper = self.PIKA_DEVICE_MAP[port]
+                self._pika_gripper = gripper
+                self._gripper_acquired = True
+                self._PIKA_DEVICE_REFS[port] = self._PIKA_DEVICE_REFS.get(port, 0) + 1
+                return gripper
             from pika.gripper import Gripper
-            self._pika_gripper = Gripper(port=self._pika_gripper_port)
-            self.PIKA_DEVICE_MAP[self._pika_gripper_port] = self._pika_gripper  # 注册共享
-            # 连接设备
-            if not self._pika_gripper.connect():
+            gripper = None
+            try:
+                gripper = Gripper(port=port)
+                if not gripper.connect():
+                    raise RuntimeError('连接Pika Gripper设备失败')
+            except Exception:
+                if gripper is not None:
+                    with contextlib.suppress(Exception):
+                        gripper.disconnect()
                 if self._dev_type in [1, 3]:
-                    self.pika_sense.disconnect()
-                raise RuntimeError('连接Pika Gripper设备失败')
+                    self._release_device("sense")
+                raise
             logger.info('Pika Gripper设备连接成功')
-        return self._pika_gripper
+            self._acquire_shared(port, gripper)
+            self._pika_gripper = gripper
+            self._gripper_acquired = True
+            return gripper
 
 
 if __name__ == '__main__':

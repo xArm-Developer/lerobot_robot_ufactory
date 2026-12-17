@@ -2,11 +2,14 @@ import sys
 import tempfile
 import yaml
 import inspect
+import logging
 from dataclasses import fields, is_dataclass
 from types import UnionType
 from typing import Union, get_args, get_origin
 from lerobot.configs.parser import *
 from lerobot.utils.utils import has_method  # 0.6.1 的 parser 不再导出 has_method
+
+logger = logging.getLogger(__name__)
 
 
 def _is_choice_registry(config_type):
@@ -78,11 +81,18 @@ def _filter_unknown_config_fields(data, config_type, resolve_choice=True):
         return data
 
     known_fields = {field.name: field for field in fields(config_type)}
-    return {
-        key: _filter_unknown_config_fields(value, known_fields[key].type)
-        for key, value in data.items()
-        if key in known_fields
-    }
+    filtered = {}
+    for key, value in data.items():
+        if key in known_fields:
+            filtered[key] = _filter_unknown_config_fields(value, known_fields[key].type)
+        else:
+            logger.warning(
+                "Ignoring unknown config field %r for %s (known fields: %s)",
+                key,
+                config_type.__name__,
+                ", ".join(sorted(known_fields)),
+            )
+    return filtered
 
 def _filtered_config_path(config_type, config_path):
     if config_path is None:

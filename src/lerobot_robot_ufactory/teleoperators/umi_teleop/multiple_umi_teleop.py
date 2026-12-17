@@ -18,6 +18,7 @@ class MultipleUmiTeleop(UFBaseTeleop):
         for key, teleop_config in self.config.teleops.items():
             self.teleops[key] = UmiTeleop(teleop_config, prefix=key)
 
+    @property
     def action_features(self) -> dict:
         action_features = {}
         for teleop in self.teleops.values():
@@ -41,8 +42,22 @@ class MultipleUmiTeleop(UFBaseTeleop):
 
     def connect(self, calibrate: bool = True) -> None:
         super().connect(calibrate)
-        for teleop in self.teleops.values():
-            teleop.connect(calibrate=calibrate)
+        connected = []
+        try:
+            for teleop in self.teleops.values():
+                teleop.connect(calibrate=calibrate)
+                connected.append(teleop)
+        except Exception:
+            for teleop in connected:
+                try:
+                    teleop.disconnect()
+                except Exception:
+                    pass
+            try:
+                super().disconnect()
+            except Exception:
+                pass
+            raise
 
     def calibrate(self) -> None:
         for teleop in self.teleops.values():

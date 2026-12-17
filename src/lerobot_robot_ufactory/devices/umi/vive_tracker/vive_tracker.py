@@ -64,9 +64,9 @@ class SingletonMeta(type):
 
 class ViveTracker(metaclass=SingletonMeta):
     def __init__(self, config_path=None, lh_config=None, args=None):
-        if hasattr(self, '_initialized'):
+        if getattr(self, "_initialized", False):
             return
-        self._initialized = True
+        self._initialized = False
         self._config_path = config_path
         self._lh_config = lh_config
         self._args = args if args else []
@@ -77,7 +77,9 @@ class ViveTracker(metaclass=SingletonMeta):
         self._latest_poses = {}
         self._latest_raw_poses = {}
         if not self._init():
+            self._initialized = False
             raise RuntimeError("Failed to initialize Vive Tracker: pysurvive context creation failed")
+        self._initialized = True
 
     def stop(self):
         """停止采集线程 (不释放 context, 可重新 start)"""
@@ -99,6 +101,7 @@ class ViveTracker(metaclass=SingletonMeta):
             except Exception as e:
                 logger.debug(f"Vive Tracker context close error: {e}")
             self._context = None
+        self._initialized = False
         logger.info("Vive Tracker disconnected")
 
     def __del__(self):

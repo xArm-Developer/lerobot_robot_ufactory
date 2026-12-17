@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 
+import contextlib
 import time
 import math
 from typing import Any
 from threading import Thread, Event, Lock
-from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 from lerobot_robot_ufactory.devices.pika import PikaDevice
 from lerobot_robot_ufactory.devices.umi.vive_tracker.transformations import Transformations
 from ..base_teleop import UFBaseTeleop
@@ -32,14 +33,16 @@ class PikaTeleop(UFBaseTeleop, Thread):
 
         tracker_to_robot_eef = list(self.config.tracker_to_robot_eef[:3]) + list(map(math.radians, self.config.tracker_to_robot_eef[3:6]))
         self.tracker_to_robot_matrix = Transformations.xyzrpy_to_rotation_matrix(*tracker_to_robot_eef)
+        # robot_base_pose 来自静态配置，预先计算一次，reset 时只做赋值
         robot_base_pose = list(self.config.robot_base_pose[:3]) + list(map(math.radians, self.config.robot_base_pose[3:6]))
-        self.robot_base_matrix = Transformations.xyzrpy_to_rotation_matrix(*robot_base_pose)
-        self.begin_tracker_robot_matrix = None
-        self._last_robot_pose = Transformations.rotation_matrix_to_xyzrxryrz(self.robot_base_matrix)
-        self._last_gripper_pos = 0.0
+        self._initial_robot_base_matrix = Transformations.xyzrpy_to_rotation_matrix(*robot_base_pose)
+        self._initial_last_robot_pose = Transformations.rotation_matrix_to_xyzrxryrz(
+            self._initial_robot_base_matrix
+        )
 
-        self.pika_device = PikaDevice(1, pika_sense_port=self.config.port)
-        self.pika_sense = self.pika_device.pika_sense
+        self.pika_device = None
+        self.pika_sense = None
+        self.reset_initial_pose()
 
     @property
     def action_features(self) -> dict:
@@ -93,22 +96,36 @@ class PikaTeleop(UFBaseTeleop, Thread):
         arm reset, the previous episode's final action pose would leak into the
         next episode's base transform and cause cumulative pose drift.
         """
-        robot_base_pose = list(self.config.robot_base_pose[:3]) + list(
-            map(math.radians, self.config.robot_base_pose[3:6])
-        )
         with self._data_lock:
-            self.robot_base_matrix = Transformations.xyzrpy_to_rotation_matrix(*robot_base_pose)
+            self.robot_base_matrix = self._initial_robot_base_matrix.copy()
             self.begin_tracker_robot_matrix = None
-            self._last_robot_pose = Transformations.rotation_matrix_to_xyzrxryrz(self.robot_base_matrix)
+            self._last_robot_pose = list(self._initial_last_robot_pose)
             self._last_gripper_pos = 0.0
             self._last_action = None
             self._teleop_enabled = False
 
     def connect(self, calibrate: bool = False) -> None:
-        super().connect(calibrate)
-        self.stop_event.clear()
-        self._is_connected = True
-        self.start()
+        if self._is_connected:
+            raise DeviceAlreadyConnectedError(f"{self} is already connected")
+        self.pika_device = PikaDevice(1, pika_sense_port=self.config.port)
+        try:
+            self.pika_sense = self.pika_device.pika_sense
+            if self.pika_sense is None:
+                raise RuntimeError("Pika Sense not available")
+            super().connect(calibrate)
+            self.stop_event.clear()
+            self._is_connected = True
+            self.start()
+        except Exception:
+            self._is_connected = False
+            self.pika_sense = None
+            if self.pika_device is not None:
+                with contextlib.suppress(Exception):
+                    self.pika_device.close()
+            self.pika_device = None
+            with contextlib.suppress(Exception):
+                super().disconnect()
+            raise
 
     def disconnect(self):
         if not self._is_connected:
@@ -120,7 +137,14 @@ class PikaTeleop(UFBaseTeleop, Thread):
             if self.is_alive():
                 self.join()
         finally:
-            super().disconnect()
+            try:
+                if self.pika_device is not None:
+                    with contextlib.suppress(Exception):
+                        self.pika_device.close()
+            finally:
+                self.pika_device = None
+                self.pika_sense = None
+                super().disconnect()
     
     def set_teleop_enabled(self, enabled: bool, obs=None):
         with self._data_lock:
@@ -145,23 +169,28 @@ class PikaTeleop(UFBaseTeleop, Thread):
                 print(f'[{self.prefix}PIKA] Teleoperation has paused')
 
     def run(self):
-        self._is_connected = True
-        init_state = self.pika_sense.get_command_state()
-        curr_state = init_state
-        sleep_time = 1 / self.config.frequency
+        try:
+            self._is_connected = True
+            init_state = self.pika_sense.get_command_state()
+            curr_state = init_state
+            sleep_time = 1 / self.config.frequency
 
-        while not self.stop_event.is_set():
-            time.sleep(sleep_time)
+            while not self.stop_event.is_set():
+                time.sleep(sleep_time)
 
-            state = self.pika_sense.get_command_state()
-            if state != curr_state:
-                curr_state = state
-                if not self._teleop_enabled and curr_state != init_state:
-                    self.set_teleop_enabled(True, self._last_action)
-                    time.sleep(1)
-                elif self._teleop_enabled and curr_state == init_state:
-                    self.set_teleop_enabled(False)
-                    continue
+                state = self.pika_sense.get_command_state()
+                if state != curr_state:
+                    curr_state = state
+                    if not self._teleop_enabled and curr_state != init_state:
+                        self.set_teleop_enabled(True, self._last_action)
+                        time.sleep(1)
+                    elif self._teleop_enabled and curr_state == init_state:
+                        self.set_teleop_enabled(False)
+                        continue
+        except Exception as exc:
+            print(f"{self} Pika teleop thread error: {exc}")
+        finally:
+            self._is_connected = False
 
     # delta action
     def get_action(self) -> dict[str, Any]:
